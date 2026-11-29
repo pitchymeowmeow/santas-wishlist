@@ -1,5 +1,6 @@
+
 import bcrypt from 'bcryptjs';
-import { getDb } from '@/lib/db';
+import { withTransaction } from '@/lib/db';
 import { route, json, fail, readBody, limit } from '@/lib/http';
 import { rateLimit, clientIp, sha256 } from '@/lib/security';
 import { createSession } from '@/lib/auth';
@@ -30,7 +31,7 @@ export const POST = route(async (request) => {
   }
 
   limit(
-    rateLimit(
+    await rateLimit(
       `reset-password-complete:ip:${clientIp(request)}`,
       30,
       3600e3
@@ -38,57 +39,64 @@ export const POST = route(async (request) => {
     'password reset attempts'
   );
 
-  const db = getDb();
   const tokenHash = sha256(token);
   const passwordHash = await bcrypt.hash(password, 12);
 
-  const userId = db.transaction(() => {
-    const reset = db.prepare(`
-      SELECT
-        rt.user_id,
-        rt.expires_at,
-        u.is_verified
-      FROM password_reset_tokens rt
-      JOIN users u ON u.id = rt.user_id
-      WHERE rt.token_hash = ?
-    `).get(tokenHash);
+  const userId = await withTransaction(async (client) => {
+    const result = await client.query(
+      `SELECT
+         rt.user_id,
+         rt.expires_at,
+         u.is_verified
+       FROM password_reset_tokens rt
+       JOIN users u ON u.id = rt.user_id
+       WHERE rt.token_hash = $1
+       FOR UPDATE OF rt, u`,
+      [tokenHash]
+    );
+
+    const reset = result.rows[0];
 
     if (
       !reset ||
-      reset.expires_at < Date.now() ||
+      Number(reset.expires_at) < Date.now() ||
       !reset.is_verified
     ) {
       return null;
     }
 
-    const updated = db.prepare(`
-      UPDATE users
-      SET password_hash = ?,
-          password_reset_completed = 1,
-          updated_at = datetime('now')
-      WHERE id = ?
-        AND is_verified = 1
-    `).run(passwordHash, reset.user_id);
+    const updated = await client.query(
+      `UPDATE users
+       SET password_hash = $1,
+           password_reset_completed = TRUE,
+           updated_at = NOW()
+       WHERE id = $2
+         AND is_verified = TRUE
+       RETURNING id`,
+      [passwordHash, reset.user_id]
+    );
 
-    if (updated.changes !== 1) {
+    if (!updated.rowCount) {
       return null;
     }
 
     // Make the reset link single-use.
-    db.prepare(`
-      DELETE FROM password_reset_tokens
-      WHERE user_id = ?
-    `).run(reset.user_id);
+    await client.query(
+      `DELETE FROM password_reset_tokens
+       WHERE user_id = $1`,
+      [reset.user_id]
+    );
 
     // Invalidate existing participant sessions.
-    db.prepare(`
-      DELETE FROM sessions
-      WHERE kind = 'user'
-        AND subject_id = ?
-    `).run(reset.user_id);
+    await client.query(
+      `DELETE FROM sessions
+       WHERE kind = 'user'
+         AND subject_id = $1`,
+      [reset.user_id]
+    );
 
     return reset.user_id;
-  }).immediate();
+  });
 
   if (!userId) {
     return fail(
@@ -97,7 +105,7 @@ export const POST = route(async (request) => {
     );
   }
 
-  createSession('user', userId);
+  await createSession('user', userId);
 
   return json({
     ok: true,

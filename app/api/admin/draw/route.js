@@ -1,34 +1,89 @@
-import { drawCompleted } from '@/lib/db';
+
+import { getDb, drawCompleted } from '@/lib/db';
 import { route, json } from '@/lib/http';
 import { requireAdmin } from '@/lib/auth';
-import { getDb } from '@/lib/db';
-import { getDrawReadiness, startDraw, sendAssignmentEmails, getResults } from '@/lib/draw';
+import {
+  getDrawReadiness,
+  startDraw,
+  sendAssignmentEmails,
+  getResults
+} from '@/lib/draw';
+
 export const dynamic = 'force-dynamic';
 
 export const GET = route(async () => {
-  requireAdmin();
-  const r = getDrawReadiness(); const db = getDb();
-  const totals = db.prepare('SELECT COUNT(*) total, COALESCE(SUM(is_verified=1),0) verified FROM users').get();
-  const completed = drawCompleted();
+  await requireAdmin();
+
+  const readiness = await getDrawReadiness();
+  const db = await getDb();
+
+  const totalsResult = await db.query(`
+    SELECT
+      COUNT(*)::int AS total,
+      COUNT(*) FILTER (WHERE is_verified = TRUE)::int AS verified
+    FROM users
+  `);
+
+  const totals = totalsResult.rows[0];
+  const completed = await drawCompleted();
+
   const body = {
     status: completed ? 'Completed' : 'Not Started',
-    totalParticipants: totals.total, verified: totals.verified,
-    completedWishlists: r.eligible.length - r.needWishlist.length,
-    eligible: r.eligible.map((u) => ({ id: u.id, number: u.number, name: u.name, items: u.items })),
-    needWishlist: r.needWishlist.map((u) => ({ id: u.id, number: u.number, name: u.name })),
-    blockers: r.blockers, canStart: !completed && r.blockers.length === 0,
-    mailing: !!global.__santaMailing,
+    totalParticipants: Number(totals.total),
+    verified: Number(totals.verified),
+
+    completedWishlists:
+      readiness.eligible.length - readiness.needWishlist.length,
+
+    eligible: readiness.eligible.map((u) => ({
+      id: u.id,
+      number: u.number,
+      name: u.name,
+      items: u.items
+    })),
+
+    needWishlist: readiness.needWishlist.map((u) => ({
+      id: u.id,
+      number: u.number,
+      name: u.name
+    })),
+
+    blockers: readiness.blockers,
+    canStart: !completed && readiness.blockers.length === 0,
+    mailing: !!global.__santaMailing
   };
+
   if (completed) {
-    const results = getResults();
-    body.results = results.map((x) => ({ assignmentId: x.assignment_id, logId: x.log_id, giverNumber: x.giver_number, secretNumber: x.secret_santa_number, giverName: x.giver_name, giverGmail: x.giver_gmail, receiverNumber: x.receiver_number, receiverName: x.receiver_name, emailStatus: x.email_status, error: x.error_message, attempts: x.attempts }));
+    const results = await getResults();
+
+    body.results = results.map((x) => ({
+      assignmentId: x.assignment_id,
+      logId: x.log_id,
+      giverNumber: x.giver_number,
+      secretNumber: x.secret_santa_number,
+      giverName: x.giver_name,
+      giverGmail: x.giver_gmail,
+      receiverNumber: x.receiver_number,
+      receiverName: x.receiver_name,
+      emailStatus: x.email_status,
+      error: x.error_message,
+      attempts: x.attempts
+    }));
   }
+
   return json(body);
 });
 
 export const POST = route(async () => {
-  requireAdmin();
-  const drawId = startDraw();                       // 1) assignments saved permanently first
-  sendAssignmentEmails().catch((e) => console.error(e)); // 2) then emails, in the background, from the saved data
+  await requireAdmin();
+
+  // Save assignments permanently before sending any emails.
+  const drawId = await startDraw();
+
+  // Send emails in the background using the saved assignments.
+  sendAssignmentEmails().catch((error) => {
+    console.error('Assignment email sending failed:', error);
+  });
+
   return json({ ok: true, drawId }, 201);
 });

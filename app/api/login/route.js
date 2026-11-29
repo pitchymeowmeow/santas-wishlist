@@ -20,33 +20,46 @@ export const POST = route(async (request) => {
   const { fullName, password } = await readBody(request);
 
   const n = validateName(fullName);
-  const passwordValue = typeof password === 'string' ? password : '';
+  const passwordValue =
+    typeof password === 'string' ? password : '';
 
   if (n.error || !passwordValue || passwordValue.length > 128) {
-    return fail('Enter your registered full name and password.', 422);
+    return fail(
+      'Enter your registered full name and password.',
+      422
+    );
   }
 
   limit(
-    rateLimit(`login:ip:${clientIp(request)}`, 30, 15 * 60e3),
+    await rateLimit(`login:ip:${clientIp(request)}`, 30, 15 * 60e3),
     'login attempts'
   );
 
   limit(
-    rateLimit(`login:name:${n.key}`, 6, 15 * 60e3),
+    await rateLimit(`login:name:${n.key}`, 6, 15 * 60e3),
     'login attempts for this account'
   );
 
-  const db = getDb();
+  const db = await getDb();
 
-  const user = db.prepare(`
-    SELECT id, password_hash, is_verified
-    FROM users
-    WHERE name_key=?
-  `).get(n.key);
+  const result = await db.query(
+    `SELECT id, password_hash, is_verified
+     FROM users
+     WHERE name_key = $1
+     LIMIT 1`,
+    [n.key]
+  );
 
-  // Use a dummy hash when the account does not exist to reduce timing differences.
+  const user = result.rows[0];
+
+  // Use a dummy hash when the account does not exist to reduce
+  // timing differences between existing and nonexistent accounts.
   const hash = user?.password_hash || await getDummyHash();
-  const passwordMatches = await bcrypt.compare(passwordValue, hash);
+
+  const passwordMatches = await bcrypt.compare(
+    passwordValue,
+    hash
+  );
 
   if (!user || !user.password_hash || !passwordMatches) {
     return fail('Incorrect name or password.', 401);
@@ -59,7 +72,7 @@ export const POST = route(async (request) => {
     );
   }
 
-  createSession('user', user.id);
+  await createSession('user', user.id);
 
   return json({
     ok: true,

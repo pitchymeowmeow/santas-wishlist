@@ -9,27 +9,41 @@ export const POST = route(async (request) => {
   const body = await readBody(request);
   const g = validateGmail(body.gmail);
 
-  if (g.error) return fail(g.error, 422);
+  if (g.error) {
+    return fail(g.error, 422);
+  }
 
   limit(
-    rateLimit(`setup-password:ip:${clientIp(request)}`, 20, 3600e3),
+    await rateLimit(
+      `setup-password:ip:${clientIp(request)}`,
+      20,
+      3600e3
+    ),
     'password setup attempts'
   );
 
   limit(
-    rateLimit(`setup-password:gmail:${g.key}`, 5, 3600e3),
+    await rateLimit(
+      `setup-password:gmail:${g.key}`,
+      5,
+      3600e3
+    ),
     'password setup attempts for this Gmail'
   );
 
-  const user = getDb()
-    .prepare(`
-      SELECT id, full_name, gmail
-      FROM users
-      WHERE gmail_key = ?
-        AND is_verified = 0
-        AND password_hash IS NULL
-    `)
-    .get(g.key);
+  const db = await getDb();
+
+  const result = await db.query(
+    `SELECT id, full_name, gmail
+     FROM users
+     WHERE gmail_key = $1
+       AND is_verified = FALSE
+       AND password_hash IS NULL
+     LIMIT 1`,
+    [g.key]
+  );
+
+  const user = result.rows[0];
 
   if (!user) {
     return fail(
@@ -43,12 +57,19 @@ export const POST = route(async (request) => {
       userId: user.id,
       purpose: 'login',
       name: user.full_name,
-      email: user.gmail,
+      email: user.gmail
     });
 
-    return json({ ...otp, email: user.gmail });
+    return json({
+      ...otp,
+      email: user.gmail
+    });
   } catch (error) {
     console.error('Password setup OTP failed:', error);
-    return fail('We could not send the verification email. Please try again.', 502);
+
+    return fail(
+      'We could not send the verification email. Please try again.',
+      502
+    );
   }
 });

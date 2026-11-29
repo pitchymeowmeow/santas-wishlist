@@ -1,6 +1,13 @@
 
-import { getDb, nextParticipantNumber, drawCompleted } from '@/lib/db';
-import { route, json, fail, readBody, limit, HttpError } from '@/lib/http';
+import { withTransaction, nextParticipantNumber } from '@/lib/db';
+import {
+  route,
+  json,
+  fail,
+  readBody,
+  limit,
+  HttpError
+} from '@/lib/http';
 import { rateLimit, clientIp } from '@/lib/security';
 import { checkOtp } from '@/lib/otp';
 import { findConflict, uniqueErrorMessage } from '@/lib/validation';
@@ -14,39 +21,58 @@ export const POST = route(async (request) => {
   }
 
   limit(
-    rateLimit(`otp:ip:${clientIp(request)}`, 60, 600e3),
+    await rateLimit(`otp:ip:${clientIp(request)}`, 60, 600e3),
     'verification attempts'
   );
 
-  const r = checkOtp(reference, String(code));
+  const result = await checkOtp(reference, String(code));
 
-  if (r.error) {
-    return fail(r.error, r.status, {
-      expired: !!r.expired,
-      locked: !!r.locked
+  if (result.error) {
+    return fail(result.error, result.status, {
+      expired: !!result.expired,
+      locked: !!result.locked
     });
   }
 
-  const row = r.row;
-  const db = getDb();
-
+  const row = result.row;
   let userId;
 
   if (row.purpose === 'register') {
-    if (drawCompleted()) {
-      return fail(
-        'Registration is closed because the Secret Santa draw has already started.',
-        403
-      );
-    }
-
     try {
-      userId = db.transaction(() => {
-        const p = db.prepare(
-          'SELECT * FROM pending_registrations WHERE id=?'
-        ).get(row.pending_id);
+      userId = await withTransaction(async (client) => {
+        // Coordinate with registration and draw operations.
+        await client.query(
+          `SELECT value
+           FROM meta
+           WHERE key = 'participant_counter'
+           FOR UPDATE`
+        );
 
-        if (!p || p.expires_at < Date.now()) {
+        const completedDraw = await client.query(
+          `SELECT 1
+           FROM draws
+           WHERE draw_status = 'completed'
+           LIMIT 1`
+        );
+
+        if (completedDraw.rowCount) {
+          throw new HttpError(
+            403,
+            'Registration is closed because the Secret Santa draw has already started.'
+          );
+        }
+
+        const pendingResult = await client.query(
+          `SELECT *
+           FROM pending_registrations
+           WHERE id = $1
+           FOR UPDATE`,
+          [row.pending_id]
+        );
+
+        const p = pendingResult.rows[0];
+
+        if (!p || Number(p.expires_at) < Date.now()) {
           throw new HttpError(
             410,
             'Your registration session expired. Please register again.'
@@ -60,20 +86,20 @@ export const POST = route(async (request) => {
           );
         }
 
-        const c = findConflict(db, {
+        const conflict = await findConflict(client, {
           nameKey: p.name_key,
           gmailKey: p.gmail_key,
           includePending: false
         });
 
-        if (c) {
-          throw new HttpError(409, c.message);
+        if (conflict) {
+          throw new HttpError(409, conflict.message);
         }
 
-        const num = nextParticipantNumber(db);
+        const participantNumber = await nextParticipantNumber(client);
 
-        const id = db.prepare(`
-          INSERT INTO users (
+        const insertResult = await client.query(
+          `INSERT INTO users (
             participant_number,
             full_name,
             name_key,
@@ -82,32 +108,36 @@ export const POST = route(async (request) => {
             password_hash,
             is_verified
           )
-          VALUES (?, ?, ?, ?, ?, ?, 1)
-        `).run(
-          num,
-          p.full_name,
-          p.name_key,
-          p.gmail,
-          p.gmail_key,
-          p.password_hash
-        ).lastInsertRowid;
+          VALUES ($1, $2, $3, $4, $5, $6, TRUE)
+          RETURNING id`,
+          [
+            participantNumber,
+            p.full_name,
+            p.name_key,
+            p.gmail,
+            p.gmail_key,
+            p.password_hash
+          ]
+        );
 
-        // Remove the pending registration after successful account creation.
-        // Its associated OTP is also removed through the foreign key.
-        db.prepare(
-          'DELETE FROM pending_registrations WHERE id=?'
-        ).run(p.id);
+        const newUserId = insertResult.rows[0].id;
 
-        return Number(id);
-      }).immediate();
-    } catch (e) {
-      const u = uniqueErrorMessage(e);
+        // Remove the pending registration after account creation.
+        await client.query(
+          'DELETE FROM pending_registrations WHERE id = $1',
+          [p.id]
+        );
 
-      if (u) {
-        throw new HttpError(409, u.message);
+        return newUserId;
+      });
+    } catch (error) {
+      const uniqueError = uniqueErrorMessage(error);
+
+      if (uniqueError) {
+        throw new HttpError(409, uniqueError.message);
       }
 
-      throw e;
+      throw error;
     }
   } else {
     // Existing OTP verification flow for invited participants.
@@ -117,16 +147,28 @@ export const POST = route(async (request) => {
       throw new HttpError(400, 'Invalid verification session.');
     }
 
-    db.prepare(`
-      UPDATE users
-      SET is_verified=1, updated_at=datetime('now')
-      WHERE id=?
-    `).run(userId);
+    await withTransaction(async (client) => {
+      const updateResult = await client.query(
+        `UPDATE users
+         SET is_verified = TRUE,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING id`,
+        [userId]
+      );
 
-    db.prepare('DELETE FROM otps WHERE id=?').run(row.id);
+      if (!updateResult.rowCount) {
+        throw new HttpError(404, 'Participant account not found.');
+      }
+
+      await client.query(
+        'DELETE FROM otps WHERE id = $1',
+        [row.id]
+      );
+    });
   }
 
-  createSession('user', userId);
+  await createSession('user', userId);
 
   return json({
     ok: true,

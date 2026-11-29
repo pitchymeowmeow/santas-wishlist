@@ -12,7 +12,7 @@ export default function Dashboard() {
   const [me, setMe] = useState(null); const [tab, setTab] = useState('wishers');
 
   useEffect(() => { api('/api/me').then(setMe).catch(() => router.replace('/login')); }, [router]);
-  async function logout() { await api('/api/logout', { method: 'POST' }).catch(() => {}); router.replace('/'); }
+  async function logout() { await api('/api/logout', { method: 'POST' }).catch(() => { }); router.replace('/'); }
   if (!me) return <main className="page"><p className="center" style={{ color: '#fff' }}>Loading the North Pole…</p></main>;
 
   return (
@@ -37,10 +37,26 @@ export default function Dashboard() {
 function Wishers() {
   const [list, setList] = useState(null); const [view, setView] = useState(null); const [error, setError] = useState('');
   useEffect(() => { api('/api/participants').then((r) => setList(r.participants)).catch((e) => setError(e.message)); }, []);
+
   async function open(p) {
     setView({ name: p.name, items: null });
-    try { const r = await api(`/api/participants/${p.id}/wishlist`); setView(r); } catch (e) { setView({ name: p.name, items: [], error: e.message }); }
+
+    try {
+      const r = await api(`/api/participants/${p.id}/wishlist`);
+
+      setView({
+        name: r.participant.full_name,
+        items: r.items
+      });
+    } catch (e) {
+      setView({
+        name: p.name,
+        items: [],
+        error: e.message
+      });
+    }
   }
+
   return (
     <section className="card">
       <h2 className="section-title">Christmas Wishers</h2>

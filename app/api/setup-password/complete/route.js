@@ -1,6 +1,6 @@
 
 import bcrypt from 'bcryptjs';
-import { getDb } from '@/lib/db';
+import { withTransaction } from '@/lib/db';
 import { route, json, fail, readBody, limit } from '@/lib/http';
 import { rateLimit, clientIp, sha256 } from '@/lib/security';
 import { createSession } from '@/lib/auth';
@@ -29,7 +29,7 @@ export const POST = route(async (request) => {
   }
 
   limit(
-    rateLimit(
+    await rateLimit(
       `setup-password-complete:ip:${clientIp(request)}`,
       30,
       3600e3
@@ -37,54 +37,60 @@ export const POST = route(async (request) => {
     'password setup attempts'
   );
 
-  const db = getDb();
   const tokenHash = sha256(token);
   const passwordHash = await bcrypt.hash(password, 12);
 
-  const userId = db.transaction(() => {
-    const invitation = db.prepare(`
-      SELECT
-        st.user_id,
-        st.expires_at,
-        u.password_hash,
-        u.is_verified
-      FROM setup_tokens st
-      JOIN users u ON u.id = st.user_id
-      WHERE st.token_hash = ?
-    `).get(tokenHash);
+  const userId = await withTransaction(async (client) => {
+    const result = await client.query(
+      `SELECT
+         st.user_id,
+         st.expires_at,
+         u.password_hash,
+         u.is_verified
+       FROM setup_tokens st
+       JOIN users u ON u.id = st.user_id
+       WHERE st.token_hash = $1
+       FOR UPDATE OF st, u`,
+      [tokenHash]
+    );
+
+    const invitation = result.rows[0];
 
     if (
       !invitation ||
-      invitation.expires_at < Date.now() ||
+      Number(invitation.expires_at) < Date.now() ||
       invitation.password_hash ||
       invitation.is_verified
     ) {
       return null;
     }
 
-    const updated = db.prepare(`
-      UPDATE users
-      SET password_hash = ?,
-          is_verified = 1,
-          updated_at = datetime('now')
-      WHERE id = ?
-        AND password_hash IS NULL
-        AND is_verified = 0
-    `).run(passwordHash, invitation.user_id);
+    const updated = await client.query(
+      `UPDATE users
+       SET password_hash = $1,
+           is_verified = TRUE,
+           updated_at = NOW()
+       WHERE id = $2
+         AND password_hash IS NULL
+         AND is_verified = FALSE
+       RETURNING id`,
+      [passwordHash, invitation.user_id]
+    );
 
-    if (updated.changes !== 1) {
+    if (!updated.rowCount) {
       return null;
     }
 
     // Delete all setup links for this participant.
-    // This makes the invitation single-use.
-    db.prepare(`
-      DELETE FROM setup_tokens
-      WHERE user_id = ?
-    `).run(invitation.user_id);
+    // This makes every invitation link single-use.
+    await client.query(
+      `DELETE FROM setup_tokens
+       WHERE user_id = $1`,
+      [invitation.user_id]
+    );
 
     return invitation.user_id;
-  }).immediate();
+  });
 
   if (!userId) {
     return fail(
@@ -93,10 +99,10 @@ export const POST = route(async (request) => {
     );
   }
 
-  createSession('user', userId);
+  await createSession('user', userId);
 
   return json({
     ok: true,
-    redirect: '/dashboard',
+    redirect: '/dashboard'
   });
 });

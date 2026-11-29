@@ -3,3 +3,10 @@ node_modules/
 data/*.db*
 .env*
 !.env.example
+
+
+#Username: your-admin-username
+#Password: your-strong-password
+
+#```node scripts/create-admin.js "santakla" "woohoo12345"
+

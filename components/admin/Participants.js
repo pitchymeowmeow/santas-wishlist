@@ -4,7 +4,21 @@ import Modal from '../Modal';
 import { ItemGrid } from '../WishlistCards';
 import { api } from '../api';
 
-const fmtDate = (s) => new Date(s.replace(' ', 'T') + 'Z').toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+const fmtDate = (value) => {
+  if (!value) return '—';
+
+  const date = typeof value === 'number' || /^\d+$/.test(String(value))
+    ? new Date(Number(value))
+    : new Date(value);
+
+  if (Number.isNaN(date.getTime())) return '—';
+
+  return date.toLocaleDateString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+};
 
 export default function Participants({ onChanged }) {
   const [q, setQ] = useState({ search: '', filter: 'all', sort: 'number', dir: 'asc', page: 1 });

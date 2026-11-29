@@ -1,15 +1,14 @@
 
 import bcrypt from 'bcryptjs';
-import { getDb } from '@/lib/db';
+import { getDb, withTransaction } from '@/lib/db';
 import { route, json, fail, readBody, limit } from '@/lib/http';
 import { requireAdmin } from '@/lib/auth';
 import { rateLimit } from '@/lib/security';
 import { sendMail, cancellationEmail } from '@/lib/mail';
 
 export const POST = route(async (request) => {
-  const admin = requireAdmin();
+  const admin = await requireAdmin();
 
-  // Do not reset while assignment emails are still being sent.
   if (global.__santaMailing) {
     return fail(
       'Assignment emails are still being sent. Please wait before resetting the draw.',
@@ -17,46 +16,106 @@ export const POST = route(async (request) => {
     );
   }
 
-  limit(rateLimit(`reset:${admin.id}`, 5, 15 * 60e3), 'reset attempts');
+  limit(
+    await rateLimit(`reset:${admin.id}`, 5, 15 * 60e3),
+    'reset attempts'
+  );
 
   const { password } = await readBody(request);
-  const db = getDb();
+  const db = await getDb();
 
-  const row = db.prepare(
-    'SELECT password_hash FROM admins WHERE id=?'
-  ).get(admin.id);
+  const result = await db.query(
+    'SELECT password_hash FROM admins WHERE id = $1',
+    [admin.id]
+  );
 
-  if (!password || !(await bcrypt.compare(String(password), row.password_hash))) {
+  const adminRecord = result.rows[0];
+
+  if (
+    !adminRecord ||
+    !password ||
+    !(await bcrypt.compare(String(password), adminRecord.password_hash))
+  ) {
     return fail('Incorrect password.', 401);
   }
 
-  // Get everyone who received an assignment in the active draw.
-  const participants = db.prepare(`
-  SELECT
-    giver.id,
-    giver.full_name,
-    giver.gmail,
-    receiver.full_name AS recipient_name
-  FROM assignments a
-  JOIN draws d ON d.id = a.draw_id
-  JOIN users giver ON giver.id = a.giver_user_id
-  JOIN users receiver ON receiver.id = a.receiver_user_id
-  WHERE d.draw_status = 'completed'
-  ORDER BY giver.full_name
-`).all();
+  const resetResult = await withTransaction(async (client) => {
+    // Lock the draw row so another reset cannot cancel it simultaneously.
+    const drawResult = await client.query(
+      `SELECT id
+       FROM draws
+       WHERE draw_status = 'completed'
+       ORDER BY id DESC
+       LIMIT 1
+       FOR UPDATE`
+    );
 
-  // Cancel the draw while preserving its assignments and history.
-  const result = db.prepare(`
-    UPDATE draws
-    SET draw_status = 'cancelled'
-    WHERE draw_status = 'completed'
-  `).run();
+    const activeDraw = drawResult.rows[0];
 
-  if (!result.changes) {
+    if (!activeDraw) {
+      return { status: 'no_draw' };
+    }
+
+    // Do not cancel while any assignment email for this draw
+    // is currently marked as sending.
+    const sendingResult = await client.query(
+      `SELECT 1
+       FROM email_logs
+       WHERE draw_id = $1
+         AND status = 'sending'
+       LIMIT 1`,
+      [activeDraw.id]
+    );
+
+    if (sendingResult.rowCount > 0) {
+      return { status: 'sending' };
+    }
+
+    const participantResult = await client.query(
+      `SELECT
+         giver.id,
+         giver.full_name,
+         giver.gmail,
+         receiver.full_name AS recipient_name
+       FROM assignments a
+       JOIN users giver ON giver.id = a.giver_user_id
+       JOIN users receiver ON receiver.id = a.receiver_user_id
+       WHERE a.draw_id = $1
+       ORDER BY giver.full_name`,
+      [activeDraw.id]
+    );
+
+    const updateResult = await client.query(
+      `UPDATE draws
+       SET draw_status = 'cancelled'
+       WHERE id = $1
+         AND draw_status = 'completed'`,
+      [activeDraw.id]
+    );
+
+    if (!updateResult.rowCount) {
+      return { status: 'no_draw' };
+    }
+
+    return {
+      status: 'cancelled',
+      participants: participantResult.rows
+    };
+  });
+
+  if (resetResult.status === 'sending') {
+    return fail(
+      'Assignment emails are still being sent. Please wait before resetting the draw.',
+      409
+    );
+  }
+
+  if (resetResult.status !== 'cancelled') {
     return fail('There is no active draw to reset.', 409);
   }
 
-  // Send cancellation emails to all participants.
+  const participants = resetResult.participants;
+
   let notified = 0;
   const failures = [];
 
@@ -66,7 +125,7 @@ export const POST = route(async (request) => {
         cancellationEmail({
           to: participant.gmail,
           name: participant.full_name,
-          recipientName: participant.recipient_name,
+          recipientName: participant.recipient_name
         })
       );
 
@@ -75,7 +134,7 @@ export const POST = route(async (request) => {
       failures.push({
         name: participant.full_name,
         email: participant.gmail,
-        error: String(error.message || error).slice(0, 200),
+        error: String(error.message || error).slice(0, 200)
       });
     }
   }
@@ -86,6 +145,6 @@ export const POST = route(async (request) => {
     total: participants.length,
     notified,
     failed: failures.length,
-    failures,
+    failures
   });
 });
