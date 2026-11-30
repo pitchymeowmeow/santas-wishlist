@@ -1,0 +1,15 @@
+node_modules/
+.next/
+data/*.db*
+.env*
+!.env.example
+
+
+#Username: your-admin-username
+#Password: your-strong-password
+
+#```node scripts/create-admin.js "Santa" "pitchy@2026"
+
+# Asus account
+# un: Asus asus | password: santa_asus123
+
