@@ -1,19 +1,50 @@
+import { requireAdmin } from "@/lib/auth";
+import { getDb, withTransaction } from "@/lib/db";
+import { fail, HttpError, json, route } from "@/lib/http";
+import { passwordResetEmail, sendMail } from "@/lib/mail";
+import { randomToken, sha256 } from "@/lib/security";
 
-import { getDb, withTransaction } from '@/lib/db';
-import { route, json, fail, HttpError } from '@/lib/http';
-import { requireAdmin } from '@/lib/auth';
-import { randomToken, sha256 } from '@/lib/security';
-import { sendMail, passwordResetEmail } from '@/lib/mail';
-
-export const dynamic = 'force-dynamic';
+export const dynamic = "force-dynamic";
 
 export const POST = route(async (_request, { params }) => {
   await requireAdmin();
 
+  // Get the correct website URL.
+  const configuredUrl = process.env.APP_URL?.trim();
+
+  const baseUrl =
+    configuredUrl ||
+    (process.env.VERCEL_URL
+      ? `https://${process.env.VERCEL_URL}`
+      : process.env.NODE_ENV !== "production"
+        ? "http://localhost:3000"
+        : null);
+
+  if (!baseUrl) {
+    console.error("APP_URL is missing in production.");
+    return fail("Password reset is not configured correctly.", 500);
+  }
+
+  let websiteUrl;
+
+  try {
+    websiteUrl = new URL(baseUrl);
+
+    if (
+      !["http:", "https:"].includes(websiteUrl.protocol) ||
+      (process.env.NODE_ENV === "production" &&
+        websiteUrl.protocol !== "https:")
+    ) {
+      throw new Error("Invalid production APP_URL.");
+    }
+  } catch {
+    return fail("Invalid APP_URL configuration.", 500);
+  }
+
   const id = Number(params.id);
 
   if (!Number.isSafeInteger(id) || id <= 0) {
-    return fail('Invalid participant ID.', 422);
+    return fail("Invalid participant ID.", 422);
   }
 
   const token = randomToken(32);
@@ -22,86 +53,73 @@ export const POST = route(async (_request, { params }) => {
 
   const db = await getDb();
 
-  let participant;
+  const participant = await withTransaction(async (client) => {
+    const result = await client.query(
+      `SELECT id, full_name, gmail, is_verified
+       FROM users
+       WHERE id = $1
+       FOR UPDATE`,
+      [id],
+    );
 
-  try {
-    participant = await withTransaction(async (client) => {
-      const result = await client.query(
-        `SELECT id, full_name, gmail, is_verified
-         FROM users
-         WHERE id = $1
-         FOR UPDATE`,
-        [id]
+    const user = result.rows[0];
+
+    if (!user) {
+      throw new HttpError(404, "Participant not found.");
+    }
+
+    if (!user.is_verified) {
+      throw new HttpError(
+        409,
+        "This participant has not activated their account.",
       );
+    }
 
-      const user = result.rows[0];
+    await client.query(
+      `DELETE FROM password_reset_tokens
+       WHERE user_id = $1`,
+      [id],
+    );
 
-      if (!user) {
-        throw new HttpError(404, 'Participant not found.');
-      }
+    await client.query(
+      `INSERT INTO password_reset_tokens (
+        token_hash,
+        user_id,
+        expires_at
+      )
+      VALUES ($1, $2, $3)`,
+      [tokenHash, id, expiresAt],
+    );
 
-      if (!user.is_verified) {
-        throw new HttpError(
-          409,
-          'This participant has not activated their account.'
-        );
-      }
+    return user;
+  });
 
-      // Invalidate previous reset links.
-      await client.query(
-        `DELETE FROM password_reset_tokens
-         WHERE user_id = $1`,
-        [id]
-      );
-
-      // Store only the hashed token.
-      await client.query(
-        `INSERT INTO password_reset_tokens (
-          token_hash,
-          user_id,
-          expires_at
-        )
-        VALUES ($1, $2, $3)`,
-        [tokenHash, id, expiresAt]
-      );
-
-      return user;
-    });
-  } catch (error) {
-    throw error;
-  }
-
-  const baseUrl = (
-    process.env.APP_URL || 'http://localhost:3000'
-  ).replace(/\/+$/, '');
-
-  const resetUrl =
-    `${baseUrl}/reset-password?token=${encodeURIComponent(token)}`;
+  const resetUrl = `${websiteUrl.origin}/reset-password?token=${encodeURIComponent(token)}`;
 
   try {
     const email = passwordResetEmail({
       name: participant.full_name,
-      resetUrl
+      resetUrl,
     });
 
     await sendMail({
       to: participant.gmail,
-      ...email
+      ...email,
     });
   } catch (error) {
     await db.query(
       `DELETE FROM password_reset_tokens
        WHERE token_hash = $1`,
-      [tokenHash]
+      [tokenHash],
     );
 
-    console.error('Password reset email failed:', error);
+    console.error("Password reset email failed:", error);
 
-    return fail('Unable to send the password reset email.', 502);
+    return fail("Unable to send the password reset email.", 502);
   }
 
   return json({
     ok: true,
-    message: `A secure password reset link has been sent to ${participant.gmail}.`
+    message: `A secure password reset link has been sent to ${participant.gmail}.`,
   });
 });
